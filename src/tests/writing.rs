@@ -337,3 +337,43 @@ fn the_target_is_also_a_block_source_of_the_whole_volume() {
     assert_eq!(source.len(), VOLUME_LEN as u64);
     w.target.flush().unwrap();
 }
+
+#[test]
+fn a_write_cut_after_n_medium_writes_leaves_every_sector_old_or_new() {
+    // One volume write that spans the stored header copy (volume bytes below
+    // 8192) and the encrypted body, unaligned at both ends: 1 + 2 medium
+    // writes, plus a read-modify-write per ragged end. Cut after every count.
+    let (offset, len) = (7_000usize, 2_700usize);
+    for method in ALL_METHODS {
+        for cut in 0..8usize {
+            let built = img::build(&Spec::new(method));
+            let flaky = Arc::new(Flaky {
+                inner: Arc::new(MemTarget::new(built.image.clone())),
+                ok: AtomicUsize::new(cut),
+            });
+            let v = bitlocker::open_writable_with_limits(flaky.clone(), FAST).unwrap();
+            let t = v.unlock_target(PASSWORD).unwrap();
+            let new = pattern(len, 0x5A);
+            let done = t.write_at(offset as u64, &new).is_ok();
+            let mut snapshot = vec![0u8; flaky.inner.len() as usize];
+            flaky.inner.read_at(0, &mut snapshot).unwrap();
+            let fresh = open(snapshot).unwrap().unlock_source(PASSWORD).unwrap();
+            let got = read_all(&fresh);
+            let mut want_new = built.plain.clone();
+            want_new[offset..offset + len].copy_from_slice(&new);
+            for sector in 0..RESERVED_START / 512 {
+                let r = sector * 512..sector * 512 + 512;
+                assert!(
+                    got[r.clone()] == built.plain[r.clone()] || got[r.clone()] == want_new[r],
+                    "{method:#x} cut {cut}: sector {sector} is neither old nor new"
+                );
+            }
+            if done {
+                assert!(
+                    got[offset..offset + len] == new[..],
+                    "{method:#x} cut {cut}"
+                );
+            }
+        }
+    }
+}
