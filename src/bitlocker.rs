@@ -5,12 +5,17 @@
 //! volume key from a password or a recovery password, and mounting what is
 //! inside.
 //!
-//! **Not yet verified against a real Windows-made volume.** The layout below
-//! was written from the public libbde and Microsoft documentation; the
-//! tests use a volume this module's test helper builds from the same
-//! description, so they prove the code agrees with itself and with the RFC
-//! 3610 and IEEE 1619 vectors, not that Windows agrees. The "unsure" items
-//! are marked `UNVERIFIED` in the comments.
+//! **Verified against volumes Windows 11 made** (a 128 MiB NTFS volume per
+//! method, AES-CBC 128 and 256, AES-XTS 128 and 256, password protector):
+//! all four unlock, the NTFS inside mounts and its files read without an
+//! error, and every encrypted sector of each volume, including the relocated
+//! first sectors, decrypts and encrypts back to the same bytes (see the
+//! `real` test module; the volumes themselves are not in the repository).
+//! The layout was written from the public libbde and Microsoft documentation;
+//! the unit tests use a volume this module's test helper builds from the
+//! same description plus the RFC 3610 and IEEE 1619 vectors. What no Windows
+//! volume has confirmed is marked `UNVERIFIED` in the comments: BitLocker To
+//! Go, and an encrypted size of zero.
 //!
 //! The volume starts with a boot sector that carries `-FVE-FS-` at byte 3,
 //! the FVE metadata GUID at byte 160 (or 424 on a BitLocker To Go volume) and
@@ -49,7 +54,7 @@ use zeroize::Zeroizing;
 
 use atlas_fs_core::error::{CorruptKind, Error, Result};
 use atlas_fs_core::fs::{ContainerVolume, FileSystem, LockedVolume, VolumeState};
-use atlas_fs_core::io::block::{BlockSource, check_range};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 use atlas_luks::luks::Mounter;
 use atlas_luks::source::{Decrypted, SectorCipher};
 
@@ -190,6 +195,30 @@ pub fn open_with_limits(source: Arc<dyn BlockSource>, limits: Limits) -> Result<
     let header = read_header(&*source)?;
     Ok(BitLocker {
         source,
+        target: None,
+        header,
+        limits,
+    })
+}
+
+/// Reads the BitLocker metadata of a volume that can be written. The volume
+/// is still read-only until [`BitLocker::write_check`] passes and
+/// [`BitLocker::unlock_target`] is given the secret.
+pub fn open_writable(target: Arc<dyn BlockTarget>) -> Result<BitLocker> {
+    open_writable_with_limits(target, Limits::default())
+}
+
+/// [`open_writable`] with other [`Limits`] (a test or the fuzz target).
+pub fn open_writable_with_limits(
+    target: Arc<dyn BlockTarget>,
+    limits: Limits,
+) -> Result<BitLocker> {
+    let copy = Arc::clone(&target);
+    let source: Arc<dyn BlockSource> = copy;
+    let header = read_header(&*source)?;
+    Ok(BitLocker {
+        source,
+        target: Some(target),
         header,
         limits,
     })
@@ -243,9 +272,20 @@ struct Header {
     method: u16,
     /// Bytes from the start that are encrypted; the rest is plain.
     encrypted_len: u64,
+    /// The encrypted volume size exactly as the block header stores it
+    /// (`encrypted_len` is this made usable: zero means all, rounded down to
+    /// a sector). Writing looks at the raw value.
+    encrypted_raw: u64,
+    /// The block header's current and next conversion state (bytes 12 and
+    /// 14). Windows writes 4 and 4 on a fully encrypted volume (measured).
+    state: (u16, u16),
     /// Where the first `header_len` bytes of the volume were moved to.
     header_off: u64,
     header_len: u64,
+    /// The three metadata block offsets the block header names (0 = none).
+    meta_offsets: [u64; 3],
+    /// Metadata size of the block read: header plus entries.
+    meta_len: u32,
     protectors: Vec<Protector>,
     fvek: Wrapped,
 }
@@ -254,6 +294,8 @@ struct Header {
 /// the parsed metadata and the source, never a secret or a key.
 pub struct BitLocker {
     source: Arc<dyn BlockSource>,
+    /// The same storage as `source`, when it was opened for writing.
+    target: Option<Arc<dyn BlockTarget>>,
     header: Header,
     limits: Limits,
 }
@@ -279,6 +321,16 @@ impl BitLocker {
     /// `Error::Unsupported` when the volume has no protector of that kind
     /// that can be used without hardware.
     pub fn unlock_source(&self, secret: &str) -> Result<Arc<dyn BlockSource>> {
+        let (method, fvek) = self.unlock_keys(secret)?;
+        Ok(Arc::new(self.read_view(
+            method,
+            &fvek,
+            Arc::clone(&self.source),
+        )?))
+    }
+
+    /// The method and the full volume encryption key `secret` opens.
+    fn unlock_keys(&self, secret: &str) -> Result<(u16, Zeroizing<Vec<u8>>)> {
         let h = &self.header;
         // What to try, in order: (protection type, hash the stretch starts from).
         let mut plan: Vec<(u16, Zeroizing<[u8; 32]>)> = Vec::new();
@@ -342,10 +394,21 @@ impl BitLocker {
             .and_then(|m| u16::try_from(m).ok())
             .filter(|m| (METHOD_CBC128_DIFFUSER..=METHOD_XTS256).contains(m))
             .unwrap_or(h.method);
-        let fvek = key_of(&fvek_plain, None)?;
+        let fvek = Zeroizing::new(key_of(&fvek_plain, None)?.to_vec());
+        Ok((method, fvek))
+    }
+
+    /// The decrypted view over `raw` with the cipher of `method` and `fvek`.
+    fn read_view(
+        &self,
+        method: u16,
+        fvek: &[u8],
+        raw: Arc<dyn BlockSource>,
+    ) -> Result<BitLockerSource> {
+        let h = &self.header;
         let (cipher, iv_step) = build_cipher(method, fvek, h.sector_size)?;
         let decrypted = Decrypted::new(
-            Arc::clone(&self.source),
+            Arc::clone(&raw),
             cipher,
             0,
             h.volume_len,
@@ -353,17 +416,20 @@ impl BitLocker {
             0,
             iv_step,
         )?;
-        Ok(Arc::new(BitLockerSource {
-            raw: Arc::clone(&self.source),
+        Ok(BitLockerSource {
+            raw,
             data: decrypted,
             len: h.volume_len,
             sector_size: h.sector_size,
             header_off: h.header_off,
             header_len: h.header_len,
             encrypted_len: h.encrypted_len,
-        }))
+        })
     }
 }
+
+pub mod write;
+pub use write::BitLockerTarget;
 
 /// A [`BitLocker`] volume with the mounter that opens what is inside it.
 struct LockedBitLocker {
@@ -763,9 +829,10 @@ fn read_block(
             },
         ));
     }
-    // UNVERIFIED: the block header fields (version 2): version at 10,
-    // encrypted volume size at 16, relocated header sectors at 28, relocated
-    // header offset at 56.
+    // The block header fields (version 2): version at 10, the current and
+    // next conversion state at 12 and 14, the encrypted volume size at 16,
+    // the relocated header sectors at 28, the three metadata offsets at 32,
+    // the relocated header offset at 56. Checked on volumes Windows made.
     let version = le16(&fixed, 10).unwrap_or(0);
     if version != 2 {
         return Err(bad_field(BLOCK, "version", u64::from(version)));
@@ -897,8 +964,16 @@ fn read_block(
         volume_len,
         method,
         encrypted_len,
+        encrypted_raw: encrypted,
+        state: (le16(&fixed, 12).unwrap_or(0), le16(&fixed, 14).unwrap_or(0)),
         header_off,
         header_len,
+        meta_offsets: [
+            le64(&fixed, 32).unwrap_or(0),
+            le64(&fixed, 40).unwrap_or(0),
+            le64(&fixed, 48).unwrap_or(0),
+        ],
+        meta_len: meta_size,
         protectors,
         fvek,
     })
@@ -911,8 +986,8 @@ fn read_block(
 struct BitLockerSource {
     raw: Arc<dyn BlockSource>,
     /// The cipher over the whole raw source; the IV follows the position on
-    /// disk (UNVERIFIED for the relocated header, which is decrypted as the
-    /// sectors it is stored in).
+    /// disk (the relocated header too: it is decrypted as the sectors it is
+    /// stored in, which Windows' own volumes confirm).
     data: Decrypted,
     len: u64,
     sector_size: u32,
@@ -974,3 +1049,6 @@ impl BlockSource for BitLockerSource {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod real;

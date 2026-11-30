@@ -51,6 +51,9 @@ pub struct Spec {
     pub nested: bool,
     /// Bytes from the start that are encrypted; 0 means all of them.
     pub encrypted_len: usize,
+    /// The block header's current and next conversion state (4 and 4 is
+    /// what Windows writes on a fully encrypted volume).
+    pub state: u16,
 }
 
 impl Spec {
@@ -64,6 +67,7 @@ impl Spec {
             tpm: false,
             nested: false,
             encrypted_len: 0,
+            state: 4,
         }
     }
 }
@@ -267,7 +271,8 @@ pub fn metadata_block(spec: &Spec) -> Vec<u8> {
     block.extend_from_slice(b"-FVE-FS-");
     block.extend_from_slice(&(((64 + meta_size) / 16) as u16).to_le_bytes());
     block.extend_from_slice(&2u16.to_le_bytes());
-    block.extend_from_slice(&[0u8; 4]);
+    block.extend_from_slice(&spec.state.to_le_bytes());
+    block.extend_from_slice(&spec.state.to_le_bytes());
     let encrypted = if spec.encrypted_len == 0 {
         VOLUME_LEN
     } else {

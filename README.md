@@ -4,9 +4,9 @@
 
 **Read BitLocker volumes (Windows 7 and later): unlock with a password or recovery password and read the decrypted volume as a `BlockSource`.**
 
-`atlas-bitlocker` parses the FVE metadata, finds the volume key, and returns a `BlockSource` that decrypts the volume sector by sector as it is read. Reading only: nothing here writes. Built on `atlas-luks`.
+`atlas-bitlocker` parses the FVE metadata, finds the volume key, and returns a `BlockSource` that decrypts the volume sector by sector as it is read. Reading, and writing through an unlocked volume (`BitLockerTarget`, which encrypts sectors with the volume key and never touches BitLocker's own metadata). Built on `atlas-luks`.
 
-> **Not yet verified against a volume made by Windows.** The tests use a synthetic volume built from the public description, plus the RFC 3610 and IEEE 1619 test vectors. Treat results from real volumes as unconfirmed until that check is done.
+> **Checked against volumes Windows 11 made**: AES-CBC 128 and 256 and AES-XTS 128 and 256 with a password protector unlock, the NTFS inside reads, and every sector decrypts and encrypts back to the same bytes. The unit tests use a synthetic volume built from the public description, plus the RFC 3610 and IEEE 1619 test vectors. BitLocker To Go volumes are not checked.
 
 ## Features
 
@@ -42,7 +42,7 @@ The password, derived keys, and the volume and full-volume keys live in `Zeroizi
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
+- **Writes only through `BitLockerTarget`,** and only to a fully encrypted volume (`BitLocker::write_check`). A write into BitLocker's metadata blocks or the stored copy of the first sectors is refused and the writer stays failed. The volume's own file system must keep that space marked used.
 
 ## Feature flags
 
@@ -71,7 +71,7 @@ Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-A
 <!-- atlas-family -->
 ## The atlas family
 
-`atlas-bitlocker` is one of the `atlas-*` crates: read-only, safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
+`atlas-bitlocker` is one of the `atlas-*` crates: safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
 
 | Crate | What it reads |
 |---|---|

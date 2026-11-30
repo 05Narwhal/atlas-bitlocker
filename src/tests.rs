@@ -686,3 +686,5 @@ fn is_bitlocker_checks_signature_and_guid() {
     togo[160..176].fill(0);
     assert!(!bitlocker::is_bitlocker(&togo));
 }
+
+mod writing;

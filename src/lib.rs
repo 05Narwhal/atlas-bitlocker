@@ -3,8 +3,10 @@
 
 //! BitLocker volumes (Windows 7 and later): reading the FVE metadata, finding
 //! the volume key from a password or a recovery password and decrypting the
-//! volume as it is read (AES-XTS and AES-CBC). Reading only: nothing here
-//! writes.
+//! volume as it is read (AES-XTS and AES-CBC). With [`bitlocker::open_writable`] the unlocked
+//! volume can also be written ([`bitlocker::BitLockerTarget`]): sectors are
+//! encrypted with the volume key, the reader's exact inverse, and the space
+//! BitLocker keeps for its own metadata is never touched.
 //!
 //! The sector decryption, key derivation and AES-XTS come from `atlas-luks`;
 //! the AES-CCM that wraps BitLocker's keys is private to this crate. The
