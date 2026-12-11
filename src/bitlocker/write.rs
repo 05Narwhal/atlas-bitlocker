@@ -71,7 +71,15 @@ impl BitLocker {
             ));
         }
         let sector = u64::from(h.sector_size);
-        if h.header_len > 0 && h.header_off < h.header_len {
+        if h.header_len == 0 {
+            // The volume's first sectors would then be stored where they are
+            // read from, on BitLocker's own boot sector: the first write
+            // there would end the volume.
+            return Err(refuse(
+                "the BitLocker volume keeps no copy of its first sectors",
+            ));
+        }
+        if h.header_off < h.header_len {
             // The stored copy would overlap the boot sectors it replaces.
             return Err(refuse("the BitLocker volume header copy is misplaced"));
         }

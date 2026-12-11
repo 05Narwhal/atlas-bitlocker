@@ -255,6 +255,23 @@ fn hostile_metadata_offsets_refuse_the_write_check() {
     }
 }
 
+/// Found by the `bitlocker_write` fuzz target: a header that names no
+/// relocated sectors put the volume's first sector on BitLocker's own boot
+/// sector, and the first write there ended the volume. Refused now.
+#[test]
+fn a_volume_with_no_copy_of_its_first_sectors_refuses_the_write_check() {
+    let built = img::build(&Spec::new(img::METHOD_XTS128));
+    let mut image = built.image;
+    for o in META_OFFSETS {
+        put(&mut image, o + 28, &0u32.to_le_bytes());
+    }
+    let mem = Arc::new(MemTarget::new(image));
+    let v = bitlocker::open_writable_with_limits(mem, FAST).unwrap();
+    assert!(v.unlock_source(PASSWORD).is_ok());
+    assert!(matches!(v.write_check(), Err(Error::ReadOnly { .. })));
+    assert!(v.unlock_target(PASSWORD).is_err());
+}
+
 #[test]
 fn eight_writers_in_one_sector_all_land() {
     let w = writable(&Spec::new(img::METHOD_XTS128));
