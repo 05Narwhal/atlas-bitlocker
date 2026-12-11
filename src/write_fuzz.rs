@@ -127,6 +127,11 @@ pub fn run(data: &[u8]) -> usize {
             assert!(result.is_err(), "a write past the end succeeded: {op:?}");
             continue;
         }
+        if bytes.is_empty() {
+            // Nothing to write: `Ok` before the latch is looked at, and
+            // nothing changes either way.
+            continue;
+        }
         if failed {
             assert!(
                 result.is_err(),
