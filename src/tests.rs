@@ -724,34 +724,94 @@ fn is_bitlocker_checks_signature_and_guid() {
 
 mod writing;
 
-/// Writes the fuzz target's seeds (`fuzz/fuzz_targets/bitlocker_unlock.rs`: password `atlas-test`, an
-/// 8-round stretch) into `ATLAS_BITLOCKER_FUZZ_SEEDS`: every method, both sector sizes, and the To Go
-/// forms (a header that does not say its sector size, the metadata GUID at 424).
-#[test]
-#[ignore = "writes the fuzz seeds: set ATLAS_BITLOCKER_FUZZ_SEEDS"]
-fn write_fuzz_seeds() {
-    let Ok(dir) = std::env::var("ATLAS_BITLOCKER_FUZZ_SEEDS") else {
-        return;
-    };
-    std::fs::create_dir_all(&dir).unwrap();
+/// The volumes the fuzz seeds are made of, named: every method, both sector
+/// sizes, and the To Go forms (a header that does not say its sector size,
+/// the metadata GUID at 424).
+fn fuzz_volumes() -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
     for method in ALL_METHODS {
         for sector in [512usize, 4096] {
             let mut spec = Spec::new(method);
             spec.sector = sector;
             spec.rounds = 8;
             let built = img::build(&spec);
-            let name = |kind: &str| format!("{dir}/m{method:x}-s{sector}-{kind}.bin");
-            std::fs::write(name("plain"), &built.image).unwrap();
+            let name = |kind: &str| format!("m{method:x}-s{sector}-{kind}");
             let mut unsaid = built.image.clone();
             unsaid[11..13].fill(0);
-            std::fs::write(name("unsaid"), unsaid).unwrap();
             let mut togo = built.image.clone();
             let boot = togo[..512].to_vec();
             togo[3..11].copy_from_slice(b"MSWIN4.1");
             togo[160..176].fill(0);
             togo[176..200].fill(0);
             put(&mut togo, 424, &boot[160..200]);
-            std::fs::write(name("togo"), togo).unwrap();
+            out.push((name("plain"), built.image));
+            out.push((name("unsaid"), unsaid));
+            out.push((name("togo"), togo));
         }
+    }
+    out
+}
+
+/// The `bitlocker_write` seeds: each volume behind a script that writes the
+/// relocated first sectors, partial and straddling sectors, a whole-sector
+/// run, the last bytes, a write past the end, a write into reserved space
+/// and one after it.
+fn write_fuzz_seeds_in_memory() -> Vec<(String, Vec<u8>)> {
+    use crate::write_fuzz::Op;
+    let len = u32::try_from(VOLUME_LEN).unwrap();
+    let op = |offset: u32, len: u16, fill: u8, step: u8| Op {
+        offset,
+        len,
+        fill,
+        step,
+    };
+    let script = Op::script(&[
+        op(0, 512, 1, 3),
+        op(100, 37, 9, 1),
+        op(4095, 2, 0xAA, 0x11),
+        op(90_000, 8192, 5, 7),
+        op(len - 700, 700, 0x40, 1),
+        op(len - 10, 20, 2, 2),
+        op(u32::try_from(HEADER_OFF).unwrap() + 10, 10, 3, 3),
+        op(0, 1, 4, 4),
+    ]);
+    fuzz_volumes()
+        .into_iter()
+        .map(|(name, image)| {
+            let mut seed = script.clone();
+            seed.extend_from_slice(&image);
+            (name, seed)
+        })
+        .collect()
+}
+
+/// Writes the fuzz targets' seeds into `ATLAS_BITLOCKER_FUZZ_SEEDS`:
+/// `bitlocker_unlock/` (password `atlas-test`, an 8-round stretch) and
+/// `bitlocker_write/` (a write script before each volume, `write_fuzz`).
+#[test]
+#[ignore = "writes the fuzz seeds: set ATLAS_BITLOCKER_FUZZ_SEEDS"]
+fn write_fuzz_seeds() {
+    let Ok(dir) = std::env::var("ATLAS_BITLOCKER_FUZZ_SEEDS") else {
+        return;
+    };
+    let unlock = format!("{dir}/bitlocker_unlock");
+    let write = format!("{dir}/bitlocker_write");
+    std::fs::create_dir_all(&unlock).unwrap();
+    std::fs::create_dir_all(&write).unwrap();
+    for (name, image) in fuzz_volumes() {
+        std::fs::write(format!("{unlock}/{name}.bin"), image).unwrap();
+    }
+    for (name, seed) in write_fuzz_seeds_in_memory() {
+        std::fs::write(format!("{write}/{name}.bin"), seed).unwrap();
+    }
+}
+
+/// Every write seed gets past the unlock and the writes land (the five
+/// writes inside the volume and outside reserved space), so ten minutes of
+/// fuzzing start from real writes.
+#[test]
+fn the_write_fuzz_seeds_reach_the_writes() {
+    for (name, seed) in write_fuzz_seeds_in_memory() {
+        assert_eq!(crate::write_fuzz::run(&seed), 5, "{name}");
     }
 }

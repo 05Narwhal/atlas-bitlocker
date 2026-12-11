@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-atlas-bitlocker = { path = ".." }
+atlas-bitlocker = { path = "..", features = ["fuzzing"] }
 atlas-fs-core = { version = "26.0.3-a", path = "../../atlas-fs-core" }
 
 # Keeps the fuzz crate out of the library's own build.
@@ -23,6 +23,13 @@ debug = 1
 [[bin]]
 name = "bitlocker_unlock"
 path = "fuzz_targets/bitlocker_unlock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bitlocker_write"
+path = "fuzz_targets/bitlocker_write.rs"
 test = false
 doc = false
 bench = false

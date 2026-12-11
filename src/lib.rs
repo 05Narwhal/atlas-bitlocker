@@ -70,6 +70,10 @@ mod ccm;
 pub mod bitlocker_image;
 #[cfg(test)]
 mod tests;
+/// The `bitlocker_write` fuzz target's body (`fuzzing` only).
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod write_fuzz;
 
 /// A damaged-header error for `structure`, with no location.
 pub(crate) fn corrupt(structure: &'static str, kind: CorruptKind) -> Error {

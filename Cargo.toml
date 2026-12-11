@@ -15,6 +15,8 @@ authors = ["Julian A. Loy"]
 [features]
 # A synthetic volume builder, for crates that test against this one.
 test-util = ["atlas-luks/test-util"]
+# The `bitlocker_write` fuzz target's body (`fuzz/`).
+fuzzing = []
 
 [dependencies]
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
