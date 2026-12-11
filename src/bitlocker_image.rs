@@ -323,7 +323,12 @@ pub fn boot_sector(sector: usize) -> Vec<u8> {
 
 /// Builds the whole volume.
 pub fn build(spec: &Spec) -> Built {
-    let plain = plain_volume();
+    let mut plain = plain_volume();
+    // The boot sector says its sector size in the BIOS parameter block, as NTFS does (also in the
+    // stored copy of the first sectors).
+    let bytes = u16::try_from(spec.sector).unwrap_or(512).to_le_bytes();
+    plain[11..13].copy_from_slice(&bytes);
+    plain[HEADER_OFF + 11..HEADER_OFF + 13].copy_from_slice(&bytes);
     let key = fvek_bytes(spec.method);
     let encrypted = if spec.encrypted_len == 0 {
         VOLUME_LEN

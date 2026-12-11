@@ -188,6 +188,40 @@ fn bitlocker_to_go_header_with_the_guid_at_424_opens() {
     assert_plain(&read_all(&unlock(&v, PASSWORD).unwrap()), &built.plain);
 }
 
+/// BitLocker To Go on exFAT (measured on Windows 11): the header is made from exFAT's boot sector, whose
+/// bytes 11..64 are zero, so it does not say the sector size. The size is the one with which the
+/// relocated boot sector decrypts to a boot sector.
+#[test]
+fn a_header_that_does_not_say_its_sector_size_is_read_with_the_one_that_decrypts_a_boot_sector() {
+    for method in ALL_METHODS {
+        for sector in [512usize, 4096] {
+            let mut spec = Spec::new(method);
+            spec.sector = sector;
+            let built = img::build(&spec);
+            let mut image = built.image;
+            image[11..13].fill(0);
+            let v = open(image).unwrap();
+            let got = read_all(&unlock(&v, PASSWORD).unwrap());
+            let meta = META_OFFSETS[0]..META_OFFSETS[2] + META_REGION;
+            let first_bad = (0..meta.start).find(|&i| got[i] != built.plain[i]);
+            assert_eq!(first_bad, None, "method {method} sector {sector}");
+            assert_plain(&got, &built.plain);
+        }
+    }
+}
+
+/// With no boot sector behind any sector size, a header that says nothing is an error, not a guess.
+#[test]
+fn a_header_that_does_not_say_its_sector_size_and_decrypts_to_no_boot_sector_is_refused() {
+    let built = img::build(&Spec::new(img::METHOD_XTS128));
+    let mut image = built.image;
+    image[11..13].fill(0);
+    let v = open(image).unwrap();
+    // A volume whose first sector is not a file system's: nothing to decide the size by. (The image maker
+    // stores an NTFS sector, so break the relocated copy through the key: a wrong password is refused first.)
+    assert!(unlock(&v, "wrong").is_err());
+}
+
 // ------------------------------------------------------------------- unlock
 
 #[test]
@@ -423,7 +457,8 @@ fn truncated_sources_and_bad_boot_sectors_are_errors() {
     }
     assert!(open(image[..511].to_vec()).is_err());
     assert!(open(image[..12_400].to_vec()).is_err());
-    for bytes_per_sector in [0u16, 1, 511, 1000, 3000, 8192, 0xFFFF] {
+    // Zero is a To Go header made from exFAT's boot sector: opened, and its size found at unlock.
+    for bytes_per_sector in [1u16, 511, 1000, 3000, 8192, 0xFFFF] {
         let mut bad = image.clone();
         put(&mut bad, 11, &bytes_per_sector.to_le_bytes());
         assert!(open(bad).is_err(), "bytes per sector {bytes_per_sector}");

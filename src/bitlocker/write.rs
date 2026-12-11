@@ -126,8 +126,9 @@ impl BitLocker {
             return Err(refuse("the BitLocker volume was opened read-only"));
         };
         let (method, fvek) = self.unlock_keys(secret)?;
-        let h = &self.header;
-        let read = self.read_view(method, &fvek, Arc::clone(&self.source))?;
+        let resolved = self.resolved(method, &fvek)?;
+        let h = resolved.get();
+        let read = self.read_view(h, method, &fvek, Arc::clone(&self.source))?;
         let (cipher, iv_step) = build_cipher(method, &fvek, h.sector_size)?;
         Ok(Arc::new(BitLockerTarget {
             raw: Arc::clone(raw),

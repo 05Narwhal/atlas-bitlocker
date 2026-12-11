@@ -262,10 +262,53 @@ impl Wrapped {
     }
 }
 
+/// The header a volume is read with: the one parsed when it was opened, or one made for the
+/// sector size [`BitLocker::resolved`] found.
+enum Resolved<'a> {
+    Parsed(&'a Header),
+    Found(Box<Header>),
+}
+
+impl Resolved<'_> {
+    fn get(&self) -> &Header {
+        match self {
+            Self::Parsed(h) => h,
+            Self::Found(h) => h,
+        }
+    }
+}
+
+/// True when `sector` is the first sector of an exFAT, NTFS or FAT volume whose own sector size is
+/// `size`: exFAT says it as a shift (byte 0x6C), the others in the BIOS parameter block (byte 11).
+/// Used to find the sector size of a header that does not say; the CBC ciphers decrypt the first
+/// 512 bytes alike with every size, so the file system's own statement is what decides.
+fn looks_like_boot_sector(sector: &[u8; 512], size: u32) -> bool {
+    let named = |at: usize, name: &[u8]| {
+        at.checked_add(name.len())
+            .and_then(|end| sector.get(at..end))
+            == Some(name)
+    };
+    if named(3, b"EXFAT   ") {
+        return sector.get(0x6C).copied().map(u32::from) == Some(size.trailing_zeros())
+            && size.is_power_of_two();
+    }
+    let in_bpb = le16(sector, 11).map(u32::from) == Some(size);
+    sector.get(510..512) == Some(&[0x55, 0xAA][..])
+        && in_bpb
+        && (named(3, b"NTFS    ")
+            || named(0x52, b"FAT32   ")
+            || named(0x36, b"FAT16   ")
+            || named(0x36, b"FAT12   "))
+}
+
 /// The parsed metadata of the first good copy.
 struct Header {
     /// Bytes per sector of the encryption (the boot sector's value).
     sector_size: u32,
+    /// False when the header does not say (BitLocker To Go on exFAT keeps exFAT's zeroed BIOS
+    /// parameter block there): `sector_size` is then 512 until the key is known and the relocated
+    /// boot sector can show which size decrypts to one (`BitLocker::resolved`).
+    sector_known: bool,
     /// Size of the decrypted volume: the source rounded down to whole sectors.
     volume_len: u64,
     /// The encryption method of the metadata header.
@@ -322,11 +365,38 @@ impl BitLocker {
     /// that can be used without hardware.
     pub fn unlock_source(&self, secret: &str) -> Result<Arc<dyn BlockSource>> {
         let (method, fvek) = self.unlock_keys(secret)?;
+        let h = self.resolved(method, &fvek)?;
         Ok(Arc::new(self.read_view(
+            h.get(),
             method,
             &fvek,
             Arc::clone(&self.source),
         )?))
+    }
+
+    /// The header to read with: the parsed one, or, when it does not say its sector size, the first
+    /// of 512, 4096, 1024 and 2048 bytes with which the relocated first sectors decrypt to a boot
+    /// sector (an exFAT, NTFS or FAT one).
+    fn resolved(&self, method: u16, fvek: &[u8]) -> Result<Resolved<'_>> {
+        if self.header.sector_known {
+            return Ok(Resolved::Parsed(&self.header));
+        }
+        for sector in [512u32, 4096, 1024, 2048] {
+            let Ok(h) = read_header_with(&*self.source, Some(sector)) else {
+                continue;
+            };
+            let Ok(view) = self.read_view(&h, method, fvek, Arc::clone(&self.source)) else {
+                continue;
+            };
+            let mut first = [0u8; 512];
+            if view.read_at(0, &mut first).is_ok() && looks_like_boot_sector(&first, sector) {
+                return Ok(Resolved::Found(Box::new(h)));
+            }
+        }
+        Err(corrupt(
+            HEADER,
+            CorruptKind::Other("no sector size decrypts the relocated boot sector"),
+        ))
     }
 
     /// The method and the full volume encryption key `secret` opens.
@@ -401,11 +471,11 @@ impl BitLocker {
     /// The decrypted view over `raw` with the cipher of `method` and `fvek`.
     fn read_view(
         &self,
+        h: &Header,
         method: u16,
         fvek: &[u8],
         raw: Arc<dyn BlockSource>,
     ) -> Result<BitLockerSource> {
-        let h = &self.header;
         let (cipher, iv_step) = build_cipher(method, fvek, h.sector_size)?;
         let decrypted = Decrypted::new(
             Arc::clone(&raw),
@@ -734,6 +804,11 @@ fn wrapped_in(buf: &[u8]) -> Option<Wrapped> {
 
 /// Reads the volume header and the first good metadata block.
 fn read_header(source: &dyn BlockSource) -> Result<Header> {
+    read_header_with(source, None)
+}
+
+/// [`read_header`] with the sector size given: what a To Go header that does not say is tried with.
+fn read_header_with(source: &dyn BlockSource, forced: Option<u32>) -> Result<Header> {
     let src_len = source.len();
     let mut head = [0u8; 512];
     if src_len < 512 {
@@ -757,15 +832,25 @@ fn read_header(source: &dyn BlockSource) -> Result<Header> {
             "BitLocker volumes made by Windows Vista are not supported",
         ));
     };
-    let sector_size = le16(&head, 11)
+    let listed = le16(&head, 11)
         .filter(|s| matches!(s, 512 | 1024 | 2048 | 4096))
-        .ok_or_else(|| {
-            bad_field(
+        .map(u32::from);
+    // exFAT's boot sector has no BIOS parameter block, and a To Go header made from it leaves the bytes
+    // per sector zero (it keeps some FAT32-looking fields further on; measured, Windows 11). The
+    // size is then found at unlock from the relocated boot sector (`BitLocker::resolved`).
+    let unsaid = le16(&head, 11) == Some(0);
+    let (sector_size, sector_known) = match (forced, listed) {
+        (Some(forced), _) => (forced, true),
+        (None, Some(listed)) => (listed, true),
+        (None, None) if unsaid => (512, false),
+        (None, None) => {
+            return Err(bad_field(
                 HEADER,
                 "bytes per sector",
                 u64::from(le16(&head, 11).unwrap_or(0)),
-            )
-        })?;
+            ));
+        }
+    };
     let sector = u64::from(sector_size);
     let volume_len = src_len
         .checked_div(sector)
@@ -793,7 +878,12 @@ fn read_header(source: &dyn BlockSource) -> Result<Header> {
         }
         seen.push(offset);
         match read_block(source, offset, sector, volume_len) {
-            Ok(header) => return Ok(header),
+            Ok(header) => {
+                return Ok(Header {
+                    sector_known,
+                    ..header
+                });
+            }
             Err(e @ (Error::Io { .. } | Error::AccessDenied { .. })) => return Err(e),
             Err(e) => {
                 first_error.get_or_insert(e);
@@ -961,6 +1051,7 @@ fn read_block(
     Ok(Header {
         sector_size: u32::try_from(sector)
             .map_err(|_| bad_field(HEADER, "bytes per sector", sector))?,
+        sector_known: true,
         volume_len,
         method,
         encrypted_len,
