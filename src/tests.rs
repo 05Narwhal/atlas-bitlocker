@@ -723,3 +723,35 @@ fn is_bitlocker_checks_signature_and_guid() {
 }
 
 mod writing;
+
+/// Writes the fuzz target's seeds (`fuzz/fuzz_targets/bitlocker_unlock.rs`: password `atlas-test`, an
+/// 8-round stretch) into `ATLAS_BITLOCKER_FUZZ_SEEDS`: every method, both sector sizes, and the To Go
+/// forms (a header that does not say its sector size, the metadata GUID at 424).
+#[test]
+#[ignore = "writes the fuzz seeds: set ATLAS_BITLOCKER_FUZZ_SEEDS"]
+fn write_fuzz_seeds() {
+    let Ok(dir) = std::env::var("ATLAS_BITLOCKER_FUZZ_SEEDS") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    for method in ALL_METHODS {
+        for sector in [512usize, 4096] {
+            let mut spec = Spec::new(method);
+            spec.sector = sector;
+            spec.rounds = 8;
+            let built = img::build(&spec);
+            let name = |kind: &str| format!("{dir}/m{method:x}-s{sector}-{kind}.bin");
+            std::fs::write(name("plain"), &built.image).unwrap();
+            let mut unsaid = built.image.clone();
+            unsaid[11..13].fill(0);
+            std::fs::write(name("unsaid"), unsaid).unwrap();
+            let mut togo = built.image.clone();
+            let boot = togo[..512].to_vec();
+            togo[3..11].copy_from_slice(b"MSWIN4.1");
+            togo[160..176].fill(0);
+            togo[176..200].fill(0);
+            put(&mut togo, 424, &boot[160..200]);
+            std::fs::write(name("togo"), togo).unwrap();
+        }
+    }
+}
