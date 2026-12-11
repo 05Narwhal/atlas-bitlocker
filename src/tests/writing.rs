@@ -272,6 +272,23 @@ fn a_volume_with_no_copy_of_its_first_sectors_refuses_the_write_check() {
     assert!(v.unlock_target(PASSWORD).is_err());
 }
 
+/// A header that does not say its sector size (To Go on exFAT) is parsed as
+/// 512 until the key shows 4096: the ranges the writer keeps come from the
+/// size found at unlock, so the whole stored copy of the first sectors is
+/// kept, not an eighth of it.
+#[test]
+fn an_unsaid_sector_size_keeps_the_whole_header_copy() {
+    let mut spec = Spec::new(img::METHOD_XTS128);
+    spec.sector = 4096;
+    let mut image = img::build(&spec).image;
+    image[11..13].fill(0);
+    let v = bitlocker::open_writable_with_limits(Arc::new(MemTarget::new(image)), FAST).unwrap();
+    let copy = HEADER_OFF as u64..(HEADER_OFF + HEADER_LEN) as u64;
+    assert!(!v.reserved_ranges().contains(&copy));
+    let (_, kept) = v.unlock_target_with_ranges(PASSWORD).unwrap();
+    assert!(kept.contains(&copy), "{kept:?}");
+}
+
 #[test]
 fn eight_writers_in_one_sector_all_land() {
     let w = writable(&Spec::new(img::METHOD_XTS128));

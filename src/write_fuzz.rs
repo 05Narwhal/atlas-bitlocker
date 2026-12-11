@@ -107,10 +107,14 @@ pub fn run(data: &[u8]) -> usize {
     let Ok(volume) = bitlocker::open_writable_with_limits(mem.clone(), LIMITS) else {
         return 0;
     };
-    let Ok(target) = volume.unlock_target(PASSWORD) else {
+    let Ok((target, reserved)) = volume.unlock_target_with_ranges(PASSWORD) else {
         return 0;
     };
-    let reserved = volume.reserved_ranges();
+    // A header that does not say its sector size is read with the size whose
+    // relocated boot sector decrypts to one: a write over that sector would
+    // leave no size to read with (the file system writer above keeps its boot
+    // sector), so the first sector is not written for that form.
+    let unsaid = image.get(11..13) == Some(&[0, 0][..]);
     let len = target.len();
     let mut failed = false;
     let mut done: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -119,6 +123,9 @@ pub fn run(data: &[u8]) -> usize {
         let offset = u64::from(op.offset);
         let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let range = offset..offset.saturating_add(total);
+        if unsaid && offset < 512 {
+            continue;
+        }
         let inside = range.end <= len;
         let reserved_hit = !bytes.is_empty() && reserved.iter().any(|r| overlaps(r, &range));
         let before = (inside && reserved_hit && !failed).then(|| mem.snapshot());
@@ -173,18 +180,7 @@ pub fn run(data: &[u8]) -> usize {
     let Ok(fresh) =
         bitlocker::open_with_limits(source, LIMITS).and_then(|v| v.unlock_source(PASSWORD))
     else {
-        // A header that does not say its sector size (To Go on exFAT) is read
-        // with the size whose relocated boot sector decrypts to one: a write
-        // over the volume's first sector that is not a boot sector leaves no
-        // size to read with. The file system writer above keeps its boot
-        // sector, so only that case may end here.
-        let unsaid = image.get(11..13) == Some(&[0, 0][..]);
-        let first_sector = done.iter().any(|(at, _)| *at < 512);
-        assert!(
-            unsaid && first_sector,
-            "the written volume no longer unlocks"
-        );
-        return done.len();
+        panic!("the written volume no longer unlocks");
     };
     for (i, (offset, bytes)) in done.iter().enumerate() {
         let mut expect = bytes.clone();

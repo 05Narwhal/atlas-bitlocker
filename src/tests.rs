@@ -807,11 +807,13 @@ fn write_fuzz_seeds() {
 }
 
 /// Every write seed gets past the unlock and the writes land (the five
-/// writes inside the volume and outside reserved space), so ten minutes of
-/// fuzzing start from real writes.
+/// writes inside the volume and outside reserved space; three where the
+/// header does not say its sector size, whose first sector is not written),
+/// so ten minutes of fuzzing start from real writes.
 #[test]
 fn the_write_fuzz_seeds_reach_the_writes() {
     for (name, seed) in write_fuzz_seeds_in_memory() {
-        assert_eq!(crate::write_fuzz::run(&seed), 5, "{name}");
+        let want = if name.ends_with("unsaid") { 3 } else { 5 };
+        assert_eq!(crate::write_fuzz::run(&seed), want, "{name}");
     }
 }

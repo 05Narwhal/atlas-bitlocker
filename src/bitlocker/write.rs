@@ -33,13 +33,16 @@ use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 use atlas_luks::source::SectorCipher;
 
-use super::{BitLocker, BitLockerSource, build_cipher};
+use super::{BitLocker, BitLockerSource, Header, build_cipher};
 
 /// What Windows reserves for one FVE metadata block: 16 clusters of 4 KiB,
 /// the extent of the `FVE2.{...}.N` file that owns it (measured on volumes
 /// Windows made; the next object, the stored header copy, starts exactly 64
 /// KiB after the first block). A block's own data is a few hundred bytes.
 const METADATA_REGION: u64 = 64 << 10;
+/// The writable volume and the byte ranges it never writes
+/// ([`BitLocker::unlock_target_with_ranges`]).
+pub type TargetWithRanges = (Arc<dyn BlockTarget>, Vec<Range<u64>>);
 /// The most bytes encrypted and written in one go.
 const MAX_RUN: usize = 1 << 20;
 /// What Windows writes in the block header's two state words of a volume that
@@ -56,7 +59,12 @@ impl BitLocker {
     /// Whether this volume may be written: `Ok` or `Error::ReadOnly` with the
     /// reason. Needs [`super::open_writable`]. Reads nothing.
     pub fn write_check(&self) -> Result<()> {
-        let h = &self.header;
+        self.write_check_on(&self.header)
+    }
+
+    /// [`BitLocker::write_check`] against `h`: the parsed header, or the one
+    /// resolved at unlock for a header that does not say its sector size.
+    fn write_check_on(&self, h: &Header) -> Result<()> {
         if self.target.is_none() {
             return Err(refuse("the BitLocker volume was opened read-only"));
         }
@@ -83,7 +91,7 @@ impl BitLocker {
             // The stored copy would overlap the boot sectors it replaces.
             return Err(refuse("the BitLocker volume header copy is misplaced"));
         }
-        let ranges = self.reserved_ranges();
+        let ranges = reserved_for(h);
         let named = h.meta_offsets.iter().filter(|&&o| o != 0).count();
         if named == 0 || ranges.is_empty() {
             return Err(refuse("the BitLocker volume names no metadata block"));
@@ -102,33 +110,23 @@ impl BitLocker {
     /// three metadata blocks (64 KiB each, or what the block
     /// needs when that is more) and the stored copy of the volume's first
     /// sectors. The file system above must have them marked used.
+    ///
+    /// Read from the parsed header: one that does not say its sector size
+    /// (BitLocker To Go on exFAT) is taken as 512 here, so the stored copy's
+    /// length can fall short until the key is known. The ranges the writer
+    /// keeps are [`BitLocker::unlock_target_with_ranges`]'s.
     pub fn reserved_ranges(&self) -> Vec<Range<u64>> {
-        let h = &self.header;
-        let sector = u64::from(h.sector_size).max(1);
-        let need = u64::from(h.meta_len)
-            .saturating_add(64)
-            .div_ceil(sector)
-            .saturating_mul(sector);
-        let region = METADATA_REGION.max(need);
-        let mut out: Vec<Range<u64>> = Vec::new();
-        for &start in h.meta_offsets.iter().filter(|&&o| o != 0) {
-            let range = start..start.saturating_add(region);
-            if !out.contains(&range) {
-                out.push(range);
-            }
-        }
-        if h.header_len > 0 {
-            out.push(h.header_off..h.header_off.saturating_add(h.header_len));
-        }
-        out
+        reserved_for(&self.header)
     }
 
-    /// The writable decrypted volume, when `secret` opens a key protector
-    /// and [`BitLocker::write_check`] passes. Needs [`super::open_writable`].
+    /// The writable decrypted volume and the ranges it never writes, when
+    /// `secret` opens a key protector and the write check passes on the
+    /// header the volume is read with (for a header that does not say its
+    /// sector size, the one found at unlock). Needs [`super::open_writable`].
     ///
     /// `Error::ReadOnly` when the volume must not be written; the errors of
     /// [`BitLocker::unlock_source`] otherwise.
-    pub fn unlock_target(&self, secret: &str) -> Result<Arc<dyn BlockTarget>> {
+    pub fn unlock_target_with_ranges(&self, secret: &str) -> Result<TargetWithRanges> {
         self.write_check()?;
         let Some(raw) = self.target.as_ref() else {
             return Err(refuse("the BitLocker volume was opened read-only"));
@@ -136,17 +134,48 @@ impl BitLocker {
         let (method, fvek) = self.unlock_keys(secret)?;
         let resolved = self.resolved(method, &fvek)?;
         let h = resolved.get();
+        self.write_check_on(h)?;
+        let reserved = reserved_for(h);
         let read = self.read_view(h, method, &fvek, Arc::clone(&self.source))?;
         let (cipher, iv_step) = build_cipher(method, &fvek, h.sector_size)?;
-        Ok(Arc::new(BitLockerTarget {
+        let target: Arc<dyn BlockTarget> = Arc::new(BitLockerTarget {
             raw: Arc::clone(raw),
             read,
             cipher,
             iv_step,
-            reserved: self.reserved_ranges(),
+            reserved: reserved.clone(),
             failed: Mutex::new(false),
-        }))
+        });
+        Ok((target, reserved))
     }
+
+    /// [`BitLocker::unlock_target_with_ranges`] without the ranges.
+    pub fn unlock_target(&self, secret: &str) -> Result<Arc<dyn BlockTarget>> {
+        self.unlock_target_with_ranges(secret)
+            .map(|(target, _)| target)
+    }
+}
+
+/// The byte ranges of the decrypted volume BitLocker owns, by header `h`
+/// ([`BitLocker::reserved_ranges`]).
+fn reserved_for(h: &Header) -> Vec<Range<u64>> {
+    let sector = u64::from(h.sector_size).max(1);
+    let need = u64::from(h.meta_len)
+        .saturating_add(64)
+        .div_ceil(sector)
+        .saturating_mul(sector);
+    let region = METADATA_REGION.max(need);
+    let mut out: Vec<Range<u64>> = Vec::new();
+    for &start in h.meta_offsets.iter().filter(|&&o| o != 0) {
+        let range = start..start.saturating_add(region);
+        if !out.contains(&range) {
+            out.push(range);
+        }
+    }
+    if h.header_len > 0 {
+        out.push(h.header_off..h.header_off.saturating_add(h.header_len));
+    }
+    out
 }
 
 /// The decrypted volume, writable. Made by [`BitLocker::unlock_target`].
