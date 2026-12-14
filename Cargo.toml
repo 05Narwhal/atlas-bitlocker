@@ -1,6 +1,6 @@
 [package]
 name = "atlas-bitlocker"
-version = "26.0.3-a"
+version = "26.1.0-a"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -20,7 +20,7 @@ fuzzing = []
 
 [dependencies]
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
-atlas-luks = { version = "26.0.3-a", path = "../atlas-luks" }
+atlas-luks = { version = "26.1.0-a", path = "../atlas-luks" }
 # The key stretch (SHA-256 chain).
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # Secrets are wiped when dropped.
@@ -28,7 +28,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # The XTS encryptor the synthetic volume builder uses.
-atlas-luks = { version = "26.0.3-a", path = "../atlas-luks", features = ["test-util"] }
+atlas-luks = { version = "26.1.0-a", path = "../atlas-luks", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
