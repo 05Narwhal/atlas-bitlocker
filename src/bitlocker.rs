@@ -516,6 +516,10 @@ impl LockedVolume for LockedBitLocker {
         let payload = self.volume.unlock_source(password)?;
         (self.mounter)(payload)
     }
+
+    fn cipher(&self) -> Option<String> {
+        Some(self.volume.method_name().to_owned())
+    }
 }
 
 /// Names the protection types of a volume for the "cannot unlock" message.
