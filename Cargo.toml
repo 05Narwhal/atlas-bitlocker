@@ -19,7 +19,7 @@ test-util = ["atlas-luks/test-util"]
 fuzzing = []
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 atlas-luks = { version = "26.1.0-a", path = "../atlas-luks" }
 # The key stretch (SHA-256 chain).
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
